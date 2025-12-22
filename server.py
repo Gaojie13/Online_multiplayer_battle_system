@@ -5,7 +5,32 @@ import json
 import sqlite3
 import time
 import random
+import urllib.request
+import re
 from game_config import *
+
+
+def get_daily_luck_bonus():
+    """爬取每日幸运数字并计算暴击率加成"""
+    url = "https://www.ttnongli.com/jinri/luckynum_2025-10-29.html"
+    try:
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'}
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as response:
+            html = response.read().decode('utf-8')
+            # 匹配 "幸运数字是5、10" 或 "幸运数字是5和10"
+            match = re.search(r'幸运数字是(\d+)[、和](\d+)', html)
+            if match:
+                n1 = int(match.group(1))
+                n2 = int(match.group(2))
+                # 规则: (num1 + num2) * 0.01
+                bonus = (n1 + n2) * 0.01
+                print(f"✨ [每日运势] 今日幸运数字: {n1}, {n2} -> 全员暴击率加成: +{int(bonus * 100)}%")
+                return bonus
+    except Exception as e:
+        print(f"⚠️ [每日运势] 获取失败: {e}")
+    return 0.0
 
 
 class DatabaseManager:
@@ -245,6 +270,7 @@ class DatabaseManager:
         cursor = self.get_cursor()
         try:
             cursor.execute("DELETE FROM users WHERE username=?", (username,))
+            cursor.execute("DELETE FROM records WHERE username=?", (username,))
             self.conn.commit()
             return True, "已删除"
         except:
@@ -296,6 +322,9 @@ class GameServer:
         self.user_room_map = {}
         self.room_id_counter = 1
         self.lock = threading.RLock()
+
+        # 获取每日运势加成
+        self.daily_crit_bonus = get_daily_luck_bonus()
 
         print(f"服务端已启动，监听 {HOST}:{PORT}...")
 
@@ -350,7 +379,8 @@ class GameServer:
                         if len(room['roles']) > idx: room['roles'].pop(idx)
 
                         # 清理各项数据
-                        for k in ['player_hp', 'player_max_hp', 'player_atk', 'player_skill_mul', 'player_shields',
+                        for k in ['player_hp', 'player_max_hp', 'player_atk', 'player_crit', 'player_skill_mul',
+                                  'player_shields',
                                   'player_next_skill']:
                             if k in room:
                                 if isinstance(room[k], list) and len(room[k]) > idx:
@@ -414,14 +444,26 @@ class GameServer:
 
                 # 基础属性
                 base_atk = room['player_atk'][idx]
+                # 技能倍率加成
+                smul = room['player_skill_mul'][idx]
+                # 暴击率
+                crit_rate = room['player_crit'][idx]
 
                 # 计算技能效果
                 power = skill['power']
 
                 # [修复] 治疗逻辑与伤害逻辑分离
                 if power < 0:
-                    # 负数代表治疗倍率
+                    # 负数代表治疗倍率 (治疗不受暴击倾向影响，或者也可以受影响？通常治疗也吃暴击/强度)
+                    # 这里暂不让治疗吃 skill_mul，保持原样，或者让它吃？
+                    # Config says "技能威力+30%". Usually applies to damage. Let's keep it for damage only for now unless requested.
                     heal_amount = int(base_atk * abs(power))
+
+                    # 治疗暴击判定
+                    is_crit = random.random() < crit_rate
+                    if is_crit:
+                        heal_amount = int(heal_amount * 1.5)
+
                     old_hp = room['player_hp'][idx]
                     max_hp = room['player_max_hp'][idx]
                     new_hp = min(max_hp, old_hp + heal_amount)
@@ -430,24 +472,41 @@ class GameServer:
                     real_heal = new_hp - old_hp
 
                     # 广播治疗信息
+                    crit_msg = " (暴击!)" if is_crit else ""
                     self.broadcast_room(room_id, {
                         'type': 'info',
-                        'msg': f"✨ {username} 使用 {skill['name']} 回复了 {real_heal} 点生命"
+                        'msg': f"✨ {username} 使用 {skill['name']} 回复了 {real_heal} 点生命{crit_msg}"
                     })
                     # [关键] 必须广播 player_update 才能让客户端血条变动
                     self.broadcast_room(room_id, {
                         'type': 'player_update',
                         'user': username,
                         'hp': new_hp,
-                        'max_hp': max_hp
+                        'max_hp': max_hp,
+                        'atk': room['player_atk'][idx],
+                        'crit': room['player_crit'][idx],
+                        'skill_mul': room['player_skill_mul'][idx]
                     })
                 else:
                     # 攻击逻辑
-                    dmg = int(base_atk * power)
+                    dmg = int(base_atk * power * smul)
+
+                    # 伤害暴击判定
+                    is_crit = random.random() < crit_rate
+                    if is_crit:
+                        dmg = int(dmg * 1.5)
+
                     room['boss_hp'] -= dmg
                     self.db.add_record(username, BOSS_LEVELS[room['boss_idx']]['name'], dmg, skill['name'])
+
+                    crit_msg = " (暴击!)" if is_crit else ""
                     self.broadcast_room(room_id, {'type': 'update_battle', 'user': username, 'dmg': dmg,
-                                                  'boss_hp': room['boss_hp']})
+                                                  'boss_hp': room['boss_hp'], 'is_crit': is_crit})
+
+                    # 额外广播一条暴击信息，增强反馈
+                    if is_crit:
+                        self.broadcast_room(room_id,
+                                            {'type': 'info', 'msg': f"💥 {username} 触发暴击！造成了 {dmg} 点伤害！"})
 
                     if room['boss_hp'] <= 0:
                         # [修复] 记录胜利数据
@@ -479,11 +538,21 @@ class GameServer:
 
                 # 简单AOE
                 for i in range(len(room['players'])):
-                    room['player_hp'][i] = max(0, room['player_hp'][i] - dmg)
+                    incoming_dmg = dmg
+                    # 护盾结算
+                    if room['player_shields'][i] < 1.0:
+                        incoming_dmg = int(incoming_dmg * room['player_shields'][i])
+                        room['player_shields'][i] = 1.0  # 消耗护盾
+                        # 可以选择广播一条消息说护盾生效了，这里简化处理
+
+                    room['player_hp'][i] = max(0, room['player_hp'][i] - incoming_dmg)
                     # 每次扣血都要广播更新状态
                     self.broadcast_room(room_id, {
                         'type': 'player_update',
                         'user': room['usernames'][i],
+                        'atk': room['player_atk'][i],
+                        'crit': room['player_crit'][i],
+                        'skill_mul': room['player_skill_mul'][i],
                         'hp': room['player_hp'][i],
                         'max_hp': room['player_max_hp'][i]
                     })
@@ -591,6 +660,8 @@ class GameServer:
                             self.rooms[rid] = {
                                 'players': [conn], 'usernames': [current_user], 'roles': [role],
                                 'player_hp': [info['hp']], 'player_max_hp': [info['hp']], 'player_atk': [info['atk']],
+                                'player_crit': [info['crit_rate'] + self.daily_crit_bonus],
+                                'player_shields': [1.0], 'player_skill_mul': [1.0],
                                 'state': 'waiting', 'boss_idx': 0, 'boss_hp': 0, 'ready_set': set(),
                                 'player_next_skill': {}
                             }
@@ -611,6 +682,9 @@ class GameServer:
                                     r['player_hp'].append(info['hp'])
                                     r['player_max_hp'].append(info['hp'])
                                     r['player_atk'].append(info['atk'])
+                                    r['player_crit'].append(info['crit_rate'] + self.daily_crit_bonus)
+                                    r['player_shields'].append(1.0)
+                                    r['player_skill_mul'].append(1.0)
                                     self.user_room_map[current_user] = rid
                                     self.send_json(conn, {'status': 'success', 'room_id': rid, 'msg': '加入成功'})
                                     self.broadcast_room(rid, {'type': 'info', 'msg': f'{current_user} 加入房间'})
@@ -639,10 +713,13 @@ class GameServer:
                                     p_infos.append({
                                         'user': r['usernames'][i], 'role': r['roles'][i],
                                         'hp': r['player_hp'][i], 'max_hp': r['player_max_hp'][i],
-                                        'atk': r['player_atk'][i]
+                                        'atk': r['player_atk'][i],
+                                        'crit': r['player_crit'][i],
+                                        'skill_mul': r['player_skill_mul'][i]
                                     })
                                 self.broadcast_room(rid, {'type': 'game_start', 'boss_name': boss['name'],
                                                           'boss_hp': boss['hp'], 'boss_max_hp': boss['hp'],
+                                                          'daily_bonus': self.daily_crit_bonus,
                                                           'players': p_infos})
 
                     elif cmd == 'ready':
@@ -699,13 +776,28 @@ class GameServer:
                                                                       int(r['player_hp'][idx] * val))
                                             inc = r['player_max_hp'][idx] - old_max
                                             msg_txt = f"生命上限提升 {inc}！"
+                                        elif buff['type'] == 'shield':
+                                            # 护盾：设置减伤倍率 (0.5 表示只受 50% 伤害)
+                                            r['player_shields'][idx] = buff['value']
+                                            msg_txt = f"获得护盾！下一次受击减伤 {int((1 - buff['value']) * 100)}%"
+                                        elif buff['type'] == 'skill_mul':
+                                            # 技能增强：叠加倍率
+                                            r['player_skill_mul'][idx] = r['player_skill_mul'][idx] * buff['value']
+                                            msg_txt = f"技能威力提升！当前倍率: {r['player_skill_mul'][idx]:.2f}x"
+                                        elif buff['type'] == 'crit_rate':
+                                            # 暴击率提升
+                                            r['player_crit'][idx] = min(1.0, r['player_crit'][idx] + buff['value'])
+                                            msg_txt = f"暴击率提升！当前暴击率: {int(r['player_crit'][idx] * 100)}%"
 
                                         # 广播效果，这样客户端才会显示新血量
                                         self.broadcast_room(rid, {
                                             'type': 'player_update',
                                             'user': current_user,
+                                            'crit': r['player_crit'][idx],
+                                            'skill_mul': r['player_skill_mul'][idx],
                                             'hp': r['player_hp'][idx],
-                                            'max_hp': r['player_max_hp'][idx]
+                                            'max_hp': r['player_max_hp'][idx],
+                                            'atk': r['player_atk'][idx]
                                         })
                                         # 私发一条提示
                                         self.send_json(conn,
@@ -715,6 +807,30 @@ class GameServer:
                         self.cleanup_user_room(current_user)
                         self.send_json(conn, {'status': 'success', 'msg': '已离开'})
 
+                    elif cmd == 'delete_self':
+                        # [新增] 用户自行注销账号
+                        if current_user == 'admin':
+                            self.send_json(conn, {'status': 'fail', 'msg': '管理员账号不可注销'})
+                        else:
+                            # 1. 清理房间
+                            self.cleanup_user_room(current_user)
+
+                            # 2. 删除数据
+                            ok, msg = self.db.delete_user(current_user)
+
+                            if ok:
+                                # 3. 清理在线状态
+                                with self.lock:
+                                    if current_user in self.logged_in_users:
+                                        del self.logged_in_users[current_user]
+                                    if conn in self.clients:
+                                        del self.clients[conn]
+
+                                # 4. 发送成功并重置状态 (复用 exit 的前端逻辑)
+                                self.send_json(conn, {'status': 'success', 'action': 'exit', 'msg': '账号已永久注销'})
+                                current_user = None
+                            else:
+                                self.send_json(conn, {'status': 'fail', 'msg': msg})
 
                     elif cmd == 'exit':
 

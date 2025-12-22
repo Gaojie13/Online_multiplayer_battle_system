@@ -288,7 +288,10 @@ class GameClient:
             if "BattleFrame" in self.frames:
                 # 只有自己需要更新UI上的血量标签
                 if user == self.username:
-                    self.frames["BattleFrame"].update_self_hp(hp, max_hp)
+                    crit = data.get('crit')
+                    skill_mul = data.get('skill_mul')
+                    atk = data.get('atk')
+                    self.frames["BattleFrame"].update_self_stats(hp, max_hp, crit, skill_mul, atk)
 
                 # 如果血量归零，可以额外提示
                 if hp <= 0:
@@ -407,13 +410,16 @@ class GameClient:
         """处理游戏开始消息，初始化战斗界面"""
         players = data.get('players', [])
         p_names = [p['user'] for p in players]
+        daily_bonus = data.get('daily_bonus', 0)
 
         if "BattleFrame" in self.frames:
             bf = self.frames["BattleFrame"]
+            bf.daily_bonus = daily_bonus
             bf.update_player_list(p_names)
 
             # 找到自己的数据并设置
             for p in players:
+                bf.update_self_stats(p['hp'], p['max_hp'], p.get('crit', 0), p.get('skill_mul', 1.0), p.get('atk'))
                 if p['user'] == self.username:
                     bf.set_player_info(p['role'], p['hp'], p['max_hp'], p['atk'])
 
@@ -683,6 +689,10 @@ class LobbyFrame(tk.Frame):
 
         tk.Button(bottom_frame, text="退出登录", command=self.logout_check, width=12).pack(side="left", padx=10)
 
+        # 注销账号按钮
+        tk.Button(bottom_frame, text="注销账号", command=self.delete_account_check, width=12, bg="#c0392b",
+                  fg="white").pack(side="left", padx=10)
+
         # 管理员按钮 (初始隐藏)
         self.btn_admin = tk.Button(bottom_frame, text="管理员面板", bg="#e84393", fg="white", width=12,
                                    command=lambda: controller.show_frame("AdminFrame"))
@@ -708,6 +718,12 @@ class LobbyFrame(tk.Frame):
         if messagebox.askyesno("确认", "确定要退出登录吗？"):
             self.controller.send_request({'action': 'exit'})
 
+    def delete_account_check(self):
+        """注销账号确认"""
+        if messagebox.askyesno("危险操作", "确定要注销（删除）您的账号吗？\n此操作不可恢复！"):
+            if messagebox.askyesno("再次确认", "真的要删除账号吗？所有数据将丢失。"):
+                self.controller.send_request({'action': 'delete_self'})
+
 
 class BattleFrame(tk.Frame):
     """
@@ -721,6 +737,7 @@ class BattleFrame(tk.Frame):
         self.max_bhp = 100  # BOSS最大血量 (默认值，防止除零错误)
         self.selected_skill = None
         self.my_role_code = None  # [新增] 记录当前角色代码，用于重绘技能按钮
+        self.daily_bonus = 0
 
         # 初始化 UI 结构
         self.create_layout()
@@ -785,7 +802,20 @@ class BattleFrame(tk.Frame):
         # 个人状态
         self.lbl_my_hp = tk.Label(self.right_panel, text="HP: -/-", bg="#f5f6fa", font=("Arial", 18, "bold"),
                                   fg="#27ae60")
-        self.lbl_my_hp.pack(pady=10)
+        self.lbl_my_hp.pack(pady=5)
+
+        self.lbl_my_atk = tk.Label(self.right_panel, text="ATK: -", bg="#f5f6fa", font=("Arial", 14, "bold"),
+                                   fg="#e74c3c")
+        self.lbl_my_atk.pack(pady=2)
+
+        # 新增：详细属性显示
+        self.lbl_my_crit = tk.Label(self.right_panel, text="暴击: -", bg="#f5f6fa",
+                                    font=("微软雅黑", 10), fg="#7f8c8d")
+        self.lbl_my_crit.pack(pady=2)
+
+        self.lbl_my_skill_mul = tk.Label(self.right_panel, text="倍率: -", bg="#f5f6fa",
+                                         font=("微软雅黑", 10), fg="#7f8c8d")
+        self.lbl_my_skill_mul.pack(pady=2)
 
         # 按钮组
         self.btn_frame = tk.Frame(self.right_panel, bg="#f5f6fa")
@@ -934,8 +964,20 @@ class BattleFrame(tk.Frame):
         self.max_bhp = bmhp
         self.update_boss_info(bname, bhp)
 
-    def update_self_hp(self, hp, mhp):
+    def update_self_stats(self, hp, mhp, crit=None, skill_mul=None, atk=None):
         self.lbl_my_hp.config(text=f"HP: {hp}/{mhp}")
+
+        if atk is not None:
+            self.lbl_my_atk.config(text=f"ATK: {atk}")
+
+        if crit is not None:
+            bonus_text = ""
+            if hasattr(self, 'daily_bonus') and self.daily_bonus > 0:
+                bonus_text = f"(幸运数字+{int(self.daily_bonus * 100)}%)"
+            self.lbl_my_crit.config(text=f"暴击: {int(crit * 100)}% {bonus_text}")
+
+        if skill_mul is not None:
+            self.lbl_my_skill_mul.config(text=f"倍率: {skill_mul:.1f}x")
 
     def reset_ui_state(self):
         """游戏结束重置界面"""
