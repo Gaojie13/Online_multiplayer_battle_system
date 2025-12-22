@@ -134,6 +134,9 @@ class GameClient:
         # 启动逻辑
         self.connect_server()
         self.init_gui()
+        self.chat_window = ChatWindow(self)
+        self.chat_window.withdraw()  # 初始隐藏
+        self.unread_chat = False  # 未读标记
 
     def setup_styles(self):
         """配置 ttk 组件的全局样式"""
@@ -241,6 +244,16 @@ class GameClient:
         except:
             pass
 
+    def refresh_chat_buttons(self):
+        for frame in self.frames.values():
+            if hasattr(frame, 'update_chat_button'):
+                frame.update_chat_button(self.unread_chat)
+
+    def open_chat(self):
+        self.unread_chat = False
+        self.refresh_chat_buttons()
+        self.chat_window.deiconify()
+        self.chat_window.lift()
     def handle_server_message(self, data):
         """
         核心消息处理分发器
@@ -257,6 +270,12 @@ class GameClient:
             self._handle_status_response(status, data, msg)
             return
 
+        if msg_type == 'chat_message':
+            self.chat_window.add_message(data['sender'], data['content'], data['time'])
+            if not self.chat_window.winfo_viewable():
+                self.unread_chat = True
+                self.refresh_chat_buttons()
+            return
         # ---------------------------------------------------------
         # 2. 游戏内广播消息
         # ---------------------------------------------------------
@@ -279,6 +298,13 @@ class GameClient:
                 bf.log(f"⚔️ {data['user']} 造成了 {data['dmg']} 点伤害")
                 bf.update_boss_hp(data['boss_hp'])
 
+        elif msg_type == 'chat_message':
+            self.chat_window.add_message(data['sender'], data['content'], data['time'])
+            # 如果窗口没显示，且发件人不是自己，则提醒
+            if not self.chat_window.winfo_viewable() and data['sender'] != self.username:
+                self.unread_chat = True
+                self.refresh_chat_buttons()  # 刷新各页面按钮状态
+
         elif msg_type == 'player_update':
             # 玩家状态更新（血量变化）
             user = data.get('user')
@@ -291,7 +317,9 @@ class GameClient:
                     crit = data.get('crit')
                     skill_mul = data.get('skill_mul')
                     atk = data.get('atk')
-                    self.frames["BattleFrame"].update_self_stats(hp, max_hp, crit, skill_mul, atk)
+                    mp = data.get('mp')
+                    max_mp = data.get('max_mp')
+                    self.frames["BattleFrame"].update_self_stats(hp, max_hp, crit, skill_mul, atk, mp, max_mp)
 
                 # 如果血量归零，可以额外提示
                 if hp <= 0:
@@ -419,7 +447,8 @@ class GameClient:
 
             # 找到自己的数据并设置
             for p in players:
-                bf.update_self_stats(p['hp'], p['max_hp'], p.get('crit', 0), p.get('skill_mul', 1.0), p.get('atk'))
+                bf.update_self_stats(p['hp'], p['max_hp'], p.get('crit', 0), p.get('skill_mul', 1.0), p.get('atk'),
+                                     p.get('mp'), p.get('max_mp'))
                 if p['user'] == self.username:
                     bf.set_player_info(p['role'], p['hp'], p['max_hp'], p['atk'])
 
@@ -688,7 +717,8 @@ class LobbyFrame(tk.Frame):
         bottom_frame.pack(side="bottom", pady=40)
 
         tk.Button(bottom_frame, text="退出登录", command=self.logout_check, width=12).pack(side="left", padx=10)
-
+        self.btn_chat = tk.Button(bottom_frame, text="💬 聊天", command=self.controller.open_chat, width=12)
+        self.btn_chat.pack(side="left", padx=10)
         # 注销账号按钮
         tk.Button(bottom_frame, text="注销账号", command=self.delete_account_check, width=12, bg="#c0392b",
                   fg="white").pack(side="left", padx=10)
@@ -724,6 +754,11 @@ class LobbyFrame(tk.Frame):
             if messagebox.askyesno("再次确认", "真的要删除账号吗？所有数据将丢失。"):
                 self.controller.send_request({'action': 'delete_self'})
 
+    def update_chat_button(self, has_unread):
+        if has_unread:
+            self.btn_chat.config(text="💬 聊天 (●)", fg="red")
+        else:
+            self.btn_chat.config(text="💬 聊天", fg="black")
 
 class BattleFrame(tk.Frame):
     """
@@ -738,6 +773,7 @@ class BattleFrame(tk.Frame):
         self.selected_skill = None
         self.my_role_code = None  # [新增] 记录当前角色代码，用于重绘技能按钮
         self.daily_bonus = 0
+        self.current_mp = 0  # [新增] 当前蓝量
 
         # 初始化 UI 结构
         self.create_layout()
@@ -819,6 +855,8 @@ class BattleFrame(tk.Frame):
 
         # 按钮组
         self.btn_frame = tk.Frame(self.right_panel, bg="#f5f6fa")
+        self.btn_frame = tk.Frame(self.right_panel, bg="#f5f6fa")
+        self.btn_frame.pack(fill="x", pady=20)
         self.btn_frame.pack(fill="x", pady=20)
 
         self.btn_ready = tk.Button(self.btn_frame, text="⚔️ 准备行动", bg="#f1c40f", fg="black",
@@ -834,8 +872,15 @@ class BattleFrame(tk.Frame):
         tk.Button(self.right_panel, text="离开房间", command=self.leave, bg="#95a5a6", fg="white").pack(side="bottom",
                                                                                                         pady=20,
                                                                                                         fill="x")
+        self.btn_chat = tk.Button(self.btn_frame, text="💬 聊天", bg="#ecf0f1", command=self.controller.open_chat)
+        self.btn_chat.pack(fill="x", pady=5)
 
     # ------------------- 核心逻辑方法 -------------------
+    def update_chat_button(self, has_unread):
+        if has_unread:
+            self.btn_chat.config(text="💬 聊天 (●)", fg="red")
+        else:
+            self.btn_chat.config(text="💬 聊天", fg="black")
 
     def update_player_list(self, names):
         """更新顶部队友列表（不写日志）"""
@@ -868,10 +913,15 @@ class BattleFrame(tk.Frame):
 
         skills = ROLE_SKILLS.get(role_code, [])
         for s in skills:
-            btn = tk.Button(self.skill_container, text=s['name'], font=("微软雅黑", 10),
-                            width=10, bg="#ecf0f1", relief="raised",
+            cost = s.get('cost', 0)
+            btn_text = f"{s['name']}\n(MP:{cost})"
+            btn = tk.Button(self.skill_container, text=btn_text, font=("微软雅黑", 9),
+                            width=12, height=2, bg="#ecf0f1", relief="raised",
                             command=lambda sc=s['code']: self.select_skill(sc))
             btn.pack(side="left", padx=5)
+
+        # 初始检查状态
+        self.update_skill_buttons_state()
 
     def select_skill(self, skill_code):
         """玩家点击技能按钮"""
@@ -879,10 +929,15 @@ class BattleFrame(tk.Frame):
 
         # 按钮高亮反馈
         all_skills = sum(ROLE_SKILLS.values(), [])
-        target_name = next((s['name'] for s in all_skills if s['code'] == skill_code), "")
+        target_name = ""
+        for s in all_skills:
+            if s['code'] == skill_code:
+                target_name = s['name']
+                break
 
         for btn in self.skill_container.winfo_children():
-            if btn.cget('text') == target_name:
+            # 按钮文本包含换行和MP，所以用 startswith 匹配名字
+            if btn.cget('text').startswith(target_name):
                 btn.config(bg="#2ecc71", fg="white", relief="sunken")
             else:
                 btn.config(bg="#ecf0f1", fg="black", relief="raised")
@@ -891,9 +946,9 @@ class BattleFrame(tk.Frame):
 
     def do_ready(self):
         """点击准备"""
-        if not self.selected_skill:
-            messagebox.showwarning("提示", "请先在左下角选择一个技能！")
-            return
+        # if not self.selected_skill:
+        #     messagebox.showwarning("提示", "请先在左下角选择一个技能！")
+        #     return
 
         self.controller.send_request({'action': 'ready', 'skill_code': self.selected_skill})
         self.btn_ready.config(state="disabled", text="已准备 (等待队友...)")
@@ -954,18 +1009,32 @@ class BattleFrame(tk.Frame):
     def update_boss_hp(self, hp):
         pct = (max(0, hp) / self.max_bhp) * 100
         self.boss_bar['value'] = pct
-        self.lbl_boss_name.config(text=f"当前领主 HP: {hp}")
+        name = getattr(self, 'boss_name', '当前领主')
+        self.lbl_boss_name.config(text=f"{name} (HP: {hp})")
 
     def update_boss_info(self, name, hp):
-        self.lbl_boss_name.config(text=f"{name} (HP: {hp})")
+        self.boss_name = name
         self.update_boss_hp(hp)
 
     def start_battle(self, bname, bhp, bmhp):
         self.max_bhp = bmhp
         self.update_boss_info(bname, bhp)
 
-    def update_self_stats(self, hp, mhp, crit=None, skill_mul=None, atk=None):
+    def update_self_stats(self, hp, mhp, crit=None, skill_mul=None, atk=None, mp=None, max_mp=None):
         self.lbl_my_hp.config(text=f"HP: {hp}/{mhp}")
+
+        if mp is not None and max_mp is not None:
+            self.current_mp = mp
+            if hasattr(self, 'lbl_my_mp'):
+                self.lbl_my_mp.config(text=f"MP: {mp}/{max_mp}")
+            else:
+                # 如果还没有MP标签，创建一个
+                self.lbl_my_mp = tk.Label(self.right_panel, text=f"MP: {mp}/{max_mp}", bg="#f5f6fa",
+                                          font=("Arial", 14, "bold"), fg="#3498db")
+                self.lbl_my_mp.pack(after=self.lbl_my_hp, pady=5)
+
+            # 更新技能按钮状态
+            self.update_skill_buttons_state()
 
         if atk is not None:
             self.lbl_my_atk.config(text=f"ATK: {atk}")
@@ -973,11 +1042,40 @@ class BattleFrame(tk.Frame):
         if crit is not None:
             bonus_text = ""
             if hasattr(self, 'daily_bonus') and self.daily_bonus > 0:
-                bonus_text = f"(幸运数字+{int(self.daily_bonus * 100)}%)"
+                bonus_text = f"(幸运+{int(self.daily_bonus * 100)}%)"
             self.lbl_my_crit.config(text=f"暴击: {int(crit * 100)}% {bonus_text}")
 
         if skill_mul is not None:
             self.lbl_my_skill_mul.config(text=f"倍率: {skill_mul:.1f}x")
+
+    def update_skill_buttons_state(self):
+        """根据当前蓝量禁用/启用技能按钮"""
+        if not self.my_role_code: return
+
+        skills = ROLE_SKILLS.get(self.my_role_code, [])
+        # 遍历按钮容器中的所有按钮
+        # 注意：这里假设按钮的顺序和 skills 列表顺序一致
+        # 或者通过 text 来匹配
+
+        buttons = [w for w in self.skill_container.winfo_children() if isinstance(w, tk.Button)]
+
+        # 如果按钮数量和技能数量不一致（可能是Buff选择界面），则不处理
+        if len(buttons) != len(skills):
+            return
+
+        for btn, skill in zip(buttons, skills):
+            cost = skill.get('cost', 0)
+            if self.current_mp < cost:
+                btn.config(state="disabled", bg="#95a5a6")  # 灰色
+            else:
+                # 如果之前被禁用，恢复正常
+                # 注意：如果当前是选中状态，应该保持选中样式？
+                # 这里简单恢复为 raised，如果选中状态丢失，用户需要重新点
+                # 或者检查是否是 selected_skill
+                if self.selected_skill == skill['code']:
+                    btn.config(state="normal", bg="#2ecc71", relief="sunken")
+                else:
+                    btn.config(state="normal", bg="#ecf0f1", relief="raised")
 
     def reset_ui_state(self):
         """游戏结束重置界面"""
@@ -1377,6 +1475,41 @@ class AdminFrame(tk.Frame):
             self.controller.send_request({'action': 'admin_generate_mock_data'})
 
 
+class ChatWindow(tk.Toplevel):
+    def __init__(self, controller):
+        super().__init__(controller.root)
+        self.controller = controller
+        self.title("全服聊天室")
+        self.geometry("400x500")
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        # 聊天显示区
+        self.txt_area = tk.Text(self, state='disabled', font=("微软雅黑", 10))
+        self.txt_area.pack(fill='both', expand=True, padx=5, pady=5)
+
+        # 输入区
+        input_frame = tk.Frame(self)
+        input_frame.pack(fill='x', padx=5, pady=5)
+        self.entry = tk.Entry(input_frame)
+        self.entry.pack(side='left', fill='x', expand=True, padx=(0, 5))
+        self.entry.bind("<Return>", lambda e: self.send_msg())
+
+        tk.Button(input_frame, text="发送", command=self.send_msg, bg="#3498db", fg="white").pack(side='right')
+
+    def send_msg(self):
+        content = self.entry.get().strip()
+        if content:
+            self.controller.send_request({'action': 'chat', 'content': content})
+            self.entry.delete(0, tk.END)
+
+    def add_message(self, sender, content, time_str):
+        self.txt_area.config(state='normal')
+        self.txt_area.insert(tk.END, f"[{time_str}] {sender}: \n{content}\n\n")
+        self.txt_area.see(tk.END)
+        self.txt_area.config(state='disabled')
+
+    def on_close(self):
+        self.withdraw()  # 隐藏而不是销毁，保留聊天记录
 if __name__ == "__main__":
     client = GameClient()
     client.run()
