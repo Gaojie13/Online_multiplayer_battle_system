@@ -64,6 +64,18 @@ class DatabaseManager:
         finally:
             cursor.close()
 
+    def set_vip_status(self, username, is_vip):
+        cursor = self.get_cursor()
+        try:
+            val = 1 if is_vip else 0
+            cursor.execute("UPDATE users SET is_vip=? WHERE username=?", (val, username))
+            self.conn.commit()
+            return True
+        except:
+            return False
+        finally:
+            cursor.close()
+
     # [新增] 高级统计查询 (用于画图)
     def get_boss_challenge_stats(self):
         cursor = self.get_cursor()
@@ -159,7 +171,15 @@ class DatabaseManager:
                                   role
                                   TEXT
                                   DEFAULT
-                                  'user'
+                                  'user',
+                                  banned
+                                  INTEGER
+                                  DEFAULT
+                                  0,
+                                  is_vip
+                                  INTEGER
+                                  DEFAULT
+                                  0
                               )''')
             cursor.execute('''CREATE TABLE IF NOT EXISTS records
                               (
@@ -189,6 +209,17 @@ class DatabaseManager:
                     print('已为 users 表添加 banned 字段')
                 except Exception as e:
                     print(f'添加 banned 字段失败: {e}')
+
+            # [新增] 检查并添加 is_vip 字段
+            try:
+                cursor.execute("SELECT is_vip FROM users LIMIT 1")
+            except Exception:
+                try:
+                    cursor.execute("ALTER TABLE users ADD COLUMN is_vip INTEGER DEFAULT 0")
+                    self.conn.commit()
+                    print('已为 users 表添加 is_vip 字段')
+                except Exception as e:
+                    print(f'添加 is_vip 字段失败: {e}')
         finally:
             cursor.close()
 
@@ -197,12 +228,12 @@ class DatabaseManager:
         try:
             cursor.execute("SELECT 1 FROM users WHERE username='admin'")
             if not cursor.fetchone():
-                cursor.execute("INSERT INTO users (username, password, role) VALUES (?, ?, ?)",
-                               ('admin', '123456', 'admin'))
+                cursor.execute("INSERT INTO users (username, password, role, is_vip) VALUES (?, ?, ?, ?)",
+                               ('admin', '123456', 'admin', 1))
                 self.conn.commit()
                 print("已初始化默认管理员账号: admin / 123456")
-        except:
-            pass
+        except Exception as e:
+            print(f"初始化管理员失败: {e}")
         finally:
             cursor.close()
 
@@ -223,6 +254,38 @@ class DatabaseManager:
             return True, "注册成功"
         except sqlite3.IntegrityError:
             return False, "用户名已存在"
+        finally:
+            cursor.close()
+
+    # [新增] 修改个人信息
+    def update_profile(self, username, old_pwd, new_username, new_pwd):
+        cursor = self.get_cursor()
+        try:
+            # 1. 验证旧密码
+            cursor.execute("SELECT id FROM users WHERE username=? AND password=?", (username, old_pwd))
+            row = cursor.fetchone()
+            if not row:
+                return False, "旧密码错误"
+
+            user_id = row[0]
+
+            # 2. 如果修改用户名，检查重复
+            if new_username and new_username != username:
+                cursor.execute("SELECT 1 FROM users WHERE username=?", (new_username,))
+                if cursor.fetchone():
+                    return False, "新用户名已存在"
+                cursor.execute("UPDATE users SET username=? WHERE id=?", (new_username, user_id))
+                # 同时更新战绩表中的用户名（如果有外键关联最好，这里手动更新）
+                cursor.execute("UPDATE records SET username=? WHERE username=?", (new_username, username))
+
+            # 3. 修改密码
+            if new_pwd:
+                cursor.execute("UPDATE users SET password=? WHERE id=?", (new_pwd, user_id))
+
+            self.conn.commit()
+            return True, "修改成功，请重新登录"
+        except Exception as e:
+            return False, f"修改失败: {e}"
         finally:
             cursor.close()
 
@@ -281,8 +344,9 @@ class DatabaseManager:
     def list_users(self):
         cursor = self.get_cursor()
         try:
-            cursor.execute("SELECT id, username, role, banned FROM users")
-            return [{'id': r[0], 'username': r[1], 'role': r[2], 'banned': bool(r[3])} for r in cursor.fetchall()]
+            cursor.execute("SELECT id, username, role, banned, is_vip FROM users")
+            return [{'id': r[0], 'username': r[1], 'role': r[2], 'banned': bool(r[3]), 'is_vip': bool(r[4])} for r in
+                    cursor.fetchall()]
         finally:
             cursor.close()
 
@@ -316,6 +380,7 @@ class GameServer:
         self.clients = {}  # conn -> username
         self.clients_roles = {}  # conn -> role_code
         self.user_roles = {}  # username -> role (admin/user)
+        self.user_vips = {}  # username -> bool (is_vip)
         self.logged_in_users = {}  # username -> conn
 
         self.rooms = {}
@@ -429,6 +494,11 @@ class GameServer:
                 conn = entity
                 if conn not in room['players']: continue
                 idx = room['players'].index(conn)
+
+                # [修复] 死亡玩家无法行动
+                if room['player_hp'][idx] <= 0:
+                    continue
+
                 username = room['usernames'][idx]
                 role_code = room['roles'][idx]
                 skills = ROLE_SKILLS.get(role_code, [])
@@ -653,9 +723,10 @@ class GameServer:
 
                             role_data = self.db.login(username, pwd)
                             if role_data:
-                                # role_data = (role, banned)
+                                # role_data = (role, banned, is_vip)
                                 role = role_data[0]
                                 banned = bool(role_data[1]) if len(role_data) > 1 and role_data[1] else False
+                                is_vip = bool(role_data[2]) if len(role_data) > 2 and role_data[2] else False
                                 if banned:
                                     self.send_json(conn, {'status': 'fail', 'msg': '账号已被封禁，无法登录'})
                                 else:
@@ -663,6 +734,7 @@ class GameServer:
                                     self.clients[conn] = current_user
                                     self.logged_in_users[username] = conn
                                     self.user_roles[username] = role
+                                    self.user_vips[username] = is_vip
                                     self.send_json(conn, {'status': 'success', 'msg': '登录成功', 'role': role})
                             else:
                                 self.send_json(conn, {'status': 'fail', 'msg': '账号或密码错误'})
@@ -702,7 +774,8 @@ class GameServer:
                                 'players': [conn], 'usernames': [current_user], 'roles': [role],
                                 'player_hp': [info['hp']], 'player_max_hp': [info['hp']], 'player_atk': [info['atk']],
                                 'player_mp': [info['mp']], 'player_max_mp': [info['mp']],
-                                'player_crit': [info['crit_rate'] + self.daily_crit_bonus],
+                                'player_crit': [info['crit_rate'] + self.daily_crit_bonus + (
+                                    0.4 if self.user_vips.get(current_user, False) else 0)],
                                 'player_shields': [1.0], 'player_skill_mul': [1.0],
                                 'state': 'waiting', 'boss_idx': 0, 'boss_hp': 0, 'ready_set': set(),
                                 'player_next_skill': {}
@@ -726,7 +799,8 @@ class GameServer:
                                     r['player_mp'].append(info['mp'])
                                     r['player_max_mp'].append(info['mp'])
                                     r['player_atk'].append(info['atk'])
-                                    r['player_crit'].append(info['crit_rate'] + self.daily_crit_bonus)
+                                    r['player_crit'].append(info['crit_rate'] + self.daily_crit_bonus + (
+                                        0.4 if self.user_vips.get(current_user, False) else 0))
                                     r['player_shields'].append(1.0)
                                     r['player_skill_mul'].append(1.0)
                                     self.user_room_map[current_user] = rid
@@ -781,7 +855,19 @@ class GameServer:
                                     r['player_next_skill'][idx] = skill_code
 
                                 self.broadcast_room(rid, {'type': 'info', 'msg': f'{current_user} 已准备'})
-                                if len(r['ready_set']) >= len(r['players']):
+
+                                # [修复] 检查是否所有存活玩家都已准备
+                                all_alive_ready = True
+                                has_alive_players = False
+                                for i, p_conn in enumerate(r['players']):
+                                    if r['player_hp'][i] > 0:  # 存活
+                                        has_alive_players = True
+                                        if p_conn not in r['ready_set']:
+                                            all_alive_ready = False
+                                            break
+
+                                # 如果没有存活玩家(全灭)，通常会在 process_round 结尾处理，但防止卡死，这里也放行
+                                if all_alive_ready and has_alive_players:
                                     self.process_round(rid)
 
                     elif cmd == 'choose_buff':
@@ -853,6 +939,29 @@ class GameServer:
                     elif cmd == 'leave_room':
                         self.cleanup_user_room(current_user)
                         self.send_json(conn, {'status': 'success', 'msg': '已离开'})
+
+                    elif cmd == 'update_profile':
+                        old_pwd = request.get('old_password')
+                        new_name = request.get('new_username')
+                        new_pwd = request.get('new_password')
+
+                        if not old_pwd:
+                            self.send_json(conn, {'status': 'fail', 'msg': '必须提供旧密码'})
+                            continue
+
+                        # 数据库操作
+                        ok, msg = self.db.update_profile(current_user, old_pwd, new_name, new_pwd)
+
+                        if ok:
+                            # 修改成功，强制下线
+                            self.send_json(conn, {'status': 'success', 'action': 'logout', 'msg': msg})
+                            self.cleanup_user_room(current_user)
+                            with self.lock:
+                                if current_user in self.logged_in_users:
+                                    del self.logged_in_users[current_user]
+                            current_user = None
+                        else:
+                            self.send_json(conn, {'status': 'fail', 'msg': msg})
 
                     elif cmd == 'delete_self':
                         # [新增] 用户自行注销账号
@@ -931,9 +1040,10 @@ class GameServer:
                             self.send_json(conn, {'type': 'error', 'msg': '权限不足'})
 
                     elif cmd == 'admin_stats':
-                        if self.user_roles.get(current_user) == 'admin':
-                            stats = self.db.get_stats()
-                            self.send_json(conn, {'type': 'admin_stats', 'stats': stats})
+                        # [修改] 开放给所有用户查看数据大屏
+                        # if self.user_roles.get(current_user) == 'admin':
+                        stats = self.db.get_stats()
+                        self.send_json(conn, {'type': 'admin_stats', 'stats': stats})
 
                     elif cmd == 'admin_delete_user':
                         if self.user_roles.get(current_user) == 'admin':
@@ -1007,6 +1117,20 @@ class GameServer:
                             target = request.get('target_user')
                             ok = self.db.unban_user(target)
                             self.send_json(conn, {'type': 'admin_action_result', 'ok': ok, 'msg': '解封成功'})
+                            # 刷新列表
+                            u_list = self.db.list_users()
+                            self.send_json(conn, {'type': 'admin_users', 'users': u_list})
+
+                    elif cmd == 'admin_set_vip':
+                        if self.user_roles.get(current_user) == 'admin':
+                            target = request.get('target_user')
+                            is_vip = request.get('is_vip')
+                            ok = self.db.set_vip_status(target, is_vip)
+                            # Update in-memory status if user is online
+                            if ok:
+                                self.user_vips[target] = is_vip
+
+                            self.send_json(conn, {'type': 'admin_action_result', 'ok': ok, 'msg': 'VIP状态更新成功'})
                             # 刷新列表
                             u_list = self.db.list_users()
                             self.send_json(conn, {'type': 'admin_users', 'users': u_list})

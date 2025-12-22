@@ -254,6 +254,7 @@ class GameClient:
         self.refresh_chat_buttons()
         self.chat_window.deiconify()
         self.chat_window.lift()
+
     def handle_server_message(self, data):
         """
         核心消息处理分发器
@@ -396,6 +397,8 @@ class GameClient:
             if "AdminFrame" in self.frames:
                 # 调用 AdminFrame 的新方法处理数据
                 self.frames["AdminFrame"].process_admin_stats(data)
+            if "StatsFrame" in self.frames:
+                self.frames["StatsFrame"].process_admin_stats(data)
 
     def _handle_status_response(self, status, data, msg):
         """处理 status='success'/'fail' 的响应"""
@@ -474,7 +477,7 @@ class GameClient:
     def init_gui(self):
         """初始化所有页面帧"""
         # 定义所有页面类
-        frames_classes = (LoginFrame, RoleSelectFrame, LobbyFrame, BattleFrame, AdminFrame)
+        frames_classes = (LoginFrame, RoleSelectFrame, LobbyFrame, BattleFrame, AdminFrame, StatsFrame)
 
         for F in frames_classes:
             page_name = F.__name__
@@ -504,6 +507,9 @@ class GameClient:
         elif page_name == "AdminFrame":
             self.stop_room_poll()
             frame.refresh_all()  # 进管理页自动刷新数据
+        elif page_name == "StatsFrame":
+            self.stop_room_poll()
+            frame.refresh_stats()  # 进数据大屏自动刷新
         else:
             self.stop_room_poll()
 
@@ -716,6 +722,14 @@ class LobbyFrame(tk.Frame):
         bottom_frame = tk.Frame(self)
         bottom_frame.pack(side="bottom", pady=40)
 
+        # [新增] 数据大屏入口
+        tk.Button(bottom_frame, text="📊 数据大屏", command=lambda: controller.show_frame("StatsFrame"),
+                  width=12, bg="#3498db", fg="white").pack(side="left", padx=10)
+
+        # [新增] 修改资料按钮
+        tk.Button(bottom_frame, text="修改资料", command=self.open_profile_window, width=12, bg="#9b59b6",
+                  fg="white").pack(side="left", padx=10)
+
         tk.Button(bottom_frame, text="退出登录", command=self.logout_check, width=12).pack(side="left", padx=10)
         self.btn_chat = tk.Button(bottom_frame, text="💬 聊天", command=self.controller.open_chat, width=12)
         self.btn_chat.pack(side="left", padx=10)
@@ -736,6 +750,49 @@ class LobbyFrame(tk.Frame):
         rid = simpledialog.askinteger("加入房间", "请输入房间 ID:")
         if rid:
             self.controller.send_request({'action': 'join_room', 'room_id': rid})
+
+    def open_profile_window(self):
+        """打开修改资料弹窗"""
+        win = tk.Toplevel(self)
+        win.title("修改个人资料")
+        win.geometry("350x300")
+
+        tk.Label(win, text="当前用户名: " + self.controller.username, font=("微软雅黑", 10)).pack(pady=10)
+
+        tk.Label(win, text="新用户名 (留空不改):").pack()
+        e_new_u = tk.Entry(win)
+        e_new_u.pack(pady=5)
+
+        tk.Label(win, text="新密码 (留空不改):").pack()
+        e_new_p = tk.Entry(win, show="*")
+        e_new_p.pack(pady=5)
+
+        tk.Label(win, text="旧密码 (必填验证):", fg="red").pack()
+        e_old_p = tk.Entry(win, show="*")
+        e_old_p.pack(pady=5)
+
+        def confirm():
+            old_p = e_old_p.get()
+            if not old_p:
+                messagebox.showwarning("提示", "请输入旧密码以验证身份")
+                return
+
+            new_u = e_new_u.get().strip()
+            new_p = e_new_p.get().strip()
+
+            if not new_u and not new_p:
+                messagebox.showinfo("提示", "未做任何修改")
+                return
+
+            self.controller.send_request({
+                'action': 'update_profile',
+                'old_password': old_p,
+                'new_username': new_u,
+                'new_password': new_p
+            })
+            win.destroy()
+
+        tk.Button(win, text="确认修改", bg="#2ecc71", fg="white", command=confirm).pack(pady=20)
 
     def check_admin(self):
         """检查用户权限，决定是否显示管理员按钮"""
@@ -760,6 +817,7 @@ class LobbyFrame(tk.Frame):
         else:
             self.btn_chat.config(text="💬 聊天", fg="black")
 
+
 class BattleFrame(tk.Frame):
     """
     战斗界面 (核心复杂界面)
@@ -774,6 +832,7 @@ class BattleFrame(tk.Frame):
         self.my_role_code = None  # [新增] 记录当前角色代码，用于重绘技能按钮
         self.daily_bonus = 0
         self.current_mp = 0  # [新增] 当前蓝量
+        self.current_hp = 1  # [新增] 当前血量，默认存活
 
         # 初始化 UI 结构
         self.create_layout()
@@ -892,6 +951,7 @@ class BattleFrame(tk.Frame):
         info = ROLES.get(role_code)
         if info:
             self.my_role_code = role_code  # [新增] 保存角色代码，用于后续刷新技能
+            self.current_hp = hp  # [新增] 同步血量
 
             # 更新头像
             img = self.controller.get_img(info.get('img'), size=(220, 220))
@@ -925,6 +985,8 @@ class BattleFrame(tk.Frame):
 
     def select_skill(self, skill_code):
         """玩家点击技能按钮"""
+        if self.current_hp <= 0: return  # [修复] 死亡无法选择
+
         self.selected_skill = skill_code
 
         # 按钮高亮反馈
@@ -960,7 +1022,11 @@ class BattleFrame(tk.Frame):
         Args:
             regenerate_skills: 是否重新渲染技能按钮（在显示Buff时应设为False）
         """
-        self.btn_ready.config(state="normal", text="⚔️ 准备行动", bg="#f1c40f")
+        if self.current_hp <= 0:
+            self.btn_ready.config(state="disabled", text="☠️ 已阵亡", bg="#7f8c8d")
+        else:
+            self.btn_ready.config(state="normal", text="⚔️ 准备行动", bg="#f1c40f")
+
         self.selected_skill = None
 
         if regenerate_skills and self.my_role_code:
@@ -968,8 +1034,15 @@ class BattleFrame(tk.Frame):
             self._generate_skill_buttons(self.my_role_code)
         else:
             # 仅仅重置按钮样式
-            for btn in self.skill_container.winfo_children():
-                btn.config(bg="#ecf0f1", fg="black", relief="raised")
+            # [修复] 如果已阵亡，不要重置为正常颜色，保持灰色
+            if self.current_hp > 0:
+                for btn in self.skill_container.winfo_children():
+                    btn.config(bg="#ecf0f1", fg="black", relief="raised")
+            else:
+                # 确保是灰色的
+                for btn in self.skill_container.winfo_children():
+                    if isinstance(btn, tk.Button):
+                        btn.config(state="disabled", bg="#95a5a6")
 
     def show_buff_options(self, options):
         """显示 Buff 选择按钮（覆盖在技能区）"""
@@ -1021,7 +1094,13 @@ class BattleFrame(tk.Frame):
         self.update_boss_info(bname, bhp)
 
     def update_self_stats(self, hp, mhp, crit=None, skill_mul=None, atk=None, mp=None, max_mp=None):
+        self.current_hp = hp
         self.lbl_my_hp.config(text=f"HP: {hp}/{mhp}")
+
+        # [新增] 每次更新状态都检查一下按钮状态（处理死亡）
+        self.update_skill_buttons_state()
+        if hp <= 0:
+            self.reset_ready_state(regenerate_skills=False)
 
         if mp is not None and max_mp is not None:
             self.current_mp = mp
@@ -1051,6 +1130,13 @@ class BattleFrame(tk.Frame):
     def update_skill_buttons_state(self):
         """根据当前蓝量禁用/启用技能按钮"""
         if not self.my_role_code: return
+
+        # [新增] 如果死亡，禁用所有技能
+        if self.current_hp <= 0:
+            for btn in self.skill_container.winfo_children():
+                if isinstance(btn, tk.Button):
+                    btn.config(state="disabled", bg="#95a5a6")
+            return
 
         skills = ROLE_SKILLS.get(self.my_role_code, [])
         # 遍历按钮容器中的所有按钮
@@ -1085,6 +1171,183 @@ class BattleFrame(tk.Frame):
     def log(self, msg):
         self.txt.insert(tk.END, f"> {msg}\n")
         self.txt.see(tk.END)
+
+
+class StatsFrame(tk.Frame):
+    """
+    普通用户可见的数据大屏
+    """
+
+    def __init__(self, parent, controller):
+        super().__init__(parent)
+        self.controller = controller
+        self.stats_data = {}
+        self.init_ui()
+
+    def init_ui(self):
+        # 顶部控制栏
+        control_frame = tk.Frame(self, pady=10)
+        control_frame.pack(fill='x', padx=20)
+
+        tk.Label(control_frame, text="📊 全服数据大屏", font=("微软雅黑", 16, "bold")).pack(side='left')
+
+        btn_frame = tk.Frame(control_frame)
+        btn_frame.pack(side='right')
+
+        tk.Button(btn_frame, text="刷新数据", command=self.refresh_stats,
+                  bg="#3498db", fg="white", font=("微软雅黑", 10)).pack(side='left', padx=5)
+
+        tk.Button(btn_frame, text="退出大屏", command=lambda: self.controller.show_frame("LobbyFrame"),
+                  bg="#e74c3c", fg="white", font=("微软雅黑", 10)).pack(side='left', padx=5)
+
+        # 图表容器
+        chart_container = tk.Frame(self)
+        chart_container.pack(fill='both', expand=True, padx=10, pady=5)
+
+        # 初始化四个图表区域
+        self.damage_fig, self.damage_ax = plt.subplots(figsize=(5, 4))
+        self.damage_canvas = FigureCanvasTkAgg(self.damage_fig, master=chart_container)
+        self.damage_widget = self.damage_canvas.get_tk_widget()
+        self.damage_widget.grid(row=0, column=0, padx=5, pady=5, sticky='nsew')
+
+        self.activity_fig, self.activity_ax = plt.subplots(figsize=(5, 4))
+        self.activity_canvas = FigureCanvasTkAgg(self.activity_fig, master=chart_container)
+        self.activity_widget = self.activity_canvas.get_tk_widget()
+        self.activity_widget.grid(row=0, column=1, padx=5, pady=5, sticky='nsew')
+
+        self.winrate_fig, self.winrate_ax = plt.subplots(figsize=(5, 4))
+        self.winrate_canvas = FigureCanvasTkAgg(self.winrate_fig, master=chart_container)
+        self.winrate_widget = self.winrate_canvas.get_tk_widget()
+        self.winrate_widget.grid(row=1, column=0, padx=5, pady=5, sticky='nsew')
+
+        self.boss_fig, self.boss_ax = plt.subplots(figsize=(5, 4))
+        self.boss_canvas = FigureCanvasTkAgg(self.boss_fig, master=chart_container)
+        self.boss_widget = self.boss_canvas.get_tk_widget()
+        self.boss_widget.grid(row=1, column=1, padx=5, pady=5, sticky='nsew')
+
+        # 配置权重
+        chart_container.grid_columnconfigure(0, weight=1)
+        chart_container.grid_columnconfigure(1, weight=1)
+        chart_container.grid_rowconfigure(0, weight=1)
+        chart_container.grid_rowconfigure(1, weight=1)
+
+        # 状态栏
+        self.stats_status = tk.Label(self, text="就绪", fg="green")
+        self.stats_status.pack(pady=5)
+
+    def refresh_stats(self):
+        self.controller.send_request({'action': 'admin_stats'})
+
+    def process_admin_stats(self, data):
+        self.stats_data = data.get('stats', {})
+        if self.stats_data:
+            self.stats_status.config(text=f"数据已更新 ({time.strftime('%H:%M:%S')})", fg="green")
+        else:
+            self.stats_status.config(text="暂无数据", fg="orange")
+        self.generate_charts()
+
+    def generate_charts(self):
+        if not self.stats_data: return
+        self.generate_damage_chart()
+        self.generate_activity_chart()
+        self.generate_winrate_chart()
+        self.generate_boss_difficulty_chart()
+
+    # --- 以下绘图逻辑复用自 AdminFrame ---
+    def generate_damage_chart(self):
+        self.damage_ax.clear()
+        top_damage = self.stats_data.get('top_damage', [])
+        if not top_damage:
+            self.damage_ax.text(0.5, 0.5, '暂无伤害数据', ha='center', va='center')
+            self.damage_canvas.draw()
+            return
+        top_damage = top_damage[:10]
+        usernames = [item['username'] for item in top_damage]
+        damages = [item['total_damage'] for item in top_damage]
+        bars = self.damage_ax.bar(usernames, damages, color=plt.cm.viridis(np.linspace(0, 1, len(usernames))))
+        for bar in bars:
+            height = bar.get_height()
+            self.damage_ax.annotate(f'{height}',
+                                    xy=(bar.get_x() + bar.get_width() / 2, height),
+                                    xytext=(0, 3), textcoords="offset points",
+                                    ha='center', va='bottom', fontsize=8)
+        self.damage_ax.set_title('玩家总伤害排名 (Top 10)', fontsize=12)
+        self.damage_ax.set_ylabel('总伤害值')
+        self.damage_ax.tick_params(axis='x', rotation=45)
+        self.damage_ax.grid(axis='y', linestyle='--', alpha=0.7)
+        self.damage_fig.tight_layout()
+        self.damage_canvas.draw()
+
+    def generate_activity_chart(self):
+        self.activity_ax.clear()
+        user_count = self.stats_data.get('user_count', 0)
+        top_damage = self.stats_data.get('top_damage', [])
+        if user_count == 0:
+            self.activity_ax.text(0.5, 0.5, '暂无用户数据', ha='center', va='center')
+            self.activity_canvas.draw()
+            return
+        active_users = len(top_damage)
+        inactive_users = max(0, user_count - active_users)
+        labels = ['活跃用户', '非活跃用户']
+        sizes = [active_users, inactive_users]
+        colors = ['#ff9999', '#66b3ff']
+        if sum(sizes) > 0:
+            self.activity_ax.pie(sizes, labels=labels, colors=colors,
+                                 autopct='%1.1f%%', startangle=90)
+            self.activity_ax.set_title(f'用户活跃度 (总用户: {user_count})', fontsize=12)
+        self.activity_canvas.draw()
+
+    def generate_winrate_chart(self):
+        self.winrate_ax.clear()
+        boss_stats = self.stats_data.get('boss_stats', [])
+        if not boss_stats:
+            self.winrate_ax.text(0.5, 0.5, '暂无挑战数据', ha='center', va='center')
+            self.winrate_canvas.draw()
+            return
+        names = [b['boss_name'] for b in boss_stats]
+        rates = [b['victory_rate'] * 100 for b in boss_stats]
+        attempts = [b['total_attempts'] for b in boss_stats]
+        colors = ['#ff6b6b' if r < 30 else '#feca57' if r < 70 else '#1dd1a1' for r in rates]
+        y_pos = np.arange(len(names))
+        bars = self.winrate_ax.barh(y_pos, rates, color=colors, edgecolor='grey', height=0.6)
+        self.winrate_ax.set_yticks(y_pos)
+        self.winrate_ax.set_yticklabels(names)
+        self.winrate_ax.set_xlabel('胜率 (%)')
+        self.winrate_ax.set_title('BOSS 挑战胜率')
+        self.winrate_ax.set_xlim(0, 115)
+        for i, bar in enumerate(bars):
+            width = bar.get_width()
+            label_text = f"{width:.1f}% ({attempts[i]}次)"
+            self.winrate_ax.text(width + 2, bar.get_y() + bar.get_height() / 2, label_text,
+                                 va='center', fontsize=9, color='black')
+        self.winrate_fig.tight_layout()
+        self.winrate_canvas.draw()
+
+    def generate_boss_difficulty_chart(self):
+        self.boss_ax.clear()
+        boss_stats = self.stats_data.get('boss_stats', [])
+        if not boss_stats:
+            self.boss_ax.text(0.5, 0.5, '暂无分析数据', ha='center', va='center')
+            self.boss_canvas.draw()
+            return
+        x_rates = [b['victory_rate'] for b in boss_stats]
+        y_dmgs = [b.get('avg_damage', 0) for b in boss_stats]
+        sizes = [b['total_attempts'] for b in boss_stats]
+        names = [b['boss_name'] for b in boss_stats]
+        if sizes:
+            max_size = max(sizes)
+            sizes_norm = [s / max_size * 500 + 50 for s in sizes]
+        else:
+            sizes_norm = []
+        self.boss_ax.scatter(x_rates, y_dmgs, s=sizes_norm, alpha=0.6, c=np.random.rand(len(names), 3))
+        for i, txt in enumerate(names):
+            self.boss_ax.annotate(txt, (x_rates[i], y_dmgs[i]), xytext=(5, 5), textcoords='offset points')
+        self.boss_ax.set_xlabel('胜率')
+        self.boss_ax.set_ylabel('平均伤害')
+        self.boss_ax.set_title('BOSS 难度分布 (气泡大小=挑战次数)')
+        self.boss_ax.grid(True, linestyle='--', alpha=0.5)
+        self.boss_fig.tight_layout()
+        self.boss_canvas.draw()
 
 
 class AdminFrame(tk.Frame):
@@ -1133,14 +1396,16 @@ class AdminFrame(tk.Frame):
                                                                                                      padx=5)
 
         # 用户列表
-        cols = ('id', 'username', 'role', 'banned')
+        cols = ('id', 'username', 'role', 'banned', 'is_vip')
         self.tree = ttk.Treeview(self.tab_users, columns=cols, show='headings', height=15)
         self.tree.heading('id', text='ID')
         self.tree.heading('username', text='用户名')
         self.tree.heading('role', text='角色')
         self.tree.heading('banned', text='状态')
+        self.tree.heading('is_vip', text='VIP')
         self.tree.column('id', width=50)
         self.tree.column('banned', width=80)
+        self.tree.column('is_vip', width=80)
         self.tree.pack(fill='both', expand=True, padx=5)
 
         # 操作区
@@ -1149,6 +1414,9 @@ class AdminFrame(tk.Frame):
 
         tk.Button(op_frame, text="封号", command=self.ban_user).pack(side='left', padx=5, pady=5)
         tk.Button(op_frame, text="解封", command=self.unban_user).pack(side='left', padx=5, pady=5)
+        tk.Button(op_frame, text="设为VIP", bg="#f1c40f", command=lambda: self.set_vip(True)).pack(side='left', padx=5,
+                                                                                                   pady=5)
+        tk.Button(op_frame, text="取消VIP", command=lambda: self.set_vip(False)).pack(side='left', padx=5, pady=5)
         tk.Button(op_frame, text="强制下线(踢出)", command=self.kick_user).pack(side='left', padx=5, pady=5)
         tk.Button(op_frame, text="删除账号", bg="#fab1a0", command=self.del_user).pack(side='right', padx=5, pady=5)
 
@@ -1305,7 +1573,8 @@ class AdminFrame(tk.Frame):
         for item in self.tree.get_children(): self.tree.delete(item)
         for u in users:
             b_txt = '封禁' if u.get('banned') else '正常'
-            self.tree.insert('', 'end', values=(u['id'], u['username'], u['role'], b_txt))
+            v_txt = 'VIP' if u.get('is_vip') else '-'
+            self.tree.insert('', 'end', values=(u['id'], u['username'], u['role'], b_txt, v_txt))
 
     def show_records(self, records):
         """[新增] 显示战绩列表"""
@@ -1459,6 +1728,13 @@ class AdminFrame(tk.Frame):
         u = self.get_selected_user()
         if u: self.controller.send_request({'action': 'admin_unban_user', 'target_user': u})
 
+    def set_vip(self, is_vip):
+        u = self.get_selected_user()
+        if not u: return
+        action_txt = "设为VIP" if is_vip else "取消VIP"
+        if messagebox.askyesno("确认", f"确定要将用户 {u} {action_txt} 吗？"):
+            self.controller.send_request({'action': 'admin_set_vip', 'target_user': u, 'is_vip': is_vip})
+
     def kick_user(self):
         u = self.get_selected_user()
         if u: self.controller.send_request({'action': 'admin_kick_user', 'target_user': u})
@@ -1510,6 +1786,8 @@ class ChatWindow(tk.Toplevel):
 
     def on_close(self):
         self.withdraw()  # 隐藏而不是销毁，保留聊天记录
+
+
 if __name__ == "__main__":
     client = GameClient()
     client.run()
